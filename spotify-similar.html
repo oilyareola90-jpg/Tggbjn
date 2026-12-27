@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Crate Digger</title>
+<style>
+:root{color-scheme:light dark;--bg:#e9eef5;--card:#fff;--fg:#17233a;--mut:#59657a;--line:#c5cfdd;--acc:#2948c7;--on:#fff}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111a2e;--card:#1a2640;--fg:#e8eefb;--mut:#9fadc8;--line:#33436a;--acc:#f2c14e;--on:#17233a}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:720px;padding:24px 16px;background:var(--bg);color:var(--fg);font:16px/1.5 "Trebuchet MS",system-ui,sans-serif}
+h1{font-size:2rem;margin:0 0 16px}
+section{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:16px;margin-bottom:16px}
+input,select,textarea,button{font:inherit;width:100%;padding:9px;margin:4px 0;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--fg)}
+button{background:var(--acc);color:var(--on);border:0;font-weight:bold;cursor:pointer}
+button:disabled{opacity:.5}
+label.t{display:flex;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)}
+label.t input{width:auto}
+small,#status{color:var(--mut)}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<h1>Crate Digger</h1>
+
+<section id="setup">
+  <input id="cid" placeholder="Spotify Client ID">
+  <small>Register this exact redirect URI in your Spotify app: <b id="redir"></b></small>
+  <button id="login">Connect Spotify</button>
+</section>
+
+<section id="app" hidden>
+  <select id="pl"></select>
+  <input id="key" type="password" placeholder="Anthropic API key (kept in memory only)">
+  <textarea id="prompt" rows="3" placeholder="e.g. darker, slower, 90s only, no artists already in the list"></textarea>
+  <input id="count" type="number" min="1" max="30" value="15" aria-label="Number of songs">
+  <button id="find">Find similar songs</button>
+  <div id="results"></div>
+  <button id="add" hidden>Add selected to playlist</button>
+  <button id="logout">Disconnect</button>
+</section>
+<p id="status" role="status"></p>
+
+<script>
+const $ = id => document.getElementById(id);
+const REDIRECT = location.origin + location.pathname;
+const SCOPES = "playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
+const say = m => $("status").textContent = m;
+let existing = [], found = [], target = "";
+
+$("redir").textContent = REDIRECT;
+$("cid").value = localStorage.getItem("cid") || "";
+
+const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)))
+  .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+$("login").onclick = async () => {
+  const cid = $("cid").value.trim();
+  if (!cid) return say("Enter your Client ID first.");
+  const verifier = b64(crypto.getRandomValues(new Uint8Array(64)));
+  const state = b64(crypto.getRandomValues(new Uint8Array(16)));
+  localStorage.setItem("cid", cid);
+  sessionStorage.setItem("verifier", verifier);
+  sessionStorage.setItem("state", state);
+  const challenge = b64(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+  location.href = "https://accounts.spotify.com/authorize?" + new URLSearchParams({
+    client_id: cid, response_type: "code", redirect_uri: REDIRECT, scope: SCOPES,
+    state, code_challenge_method: "S256", code_challenge: challenge });
+};
+
+async function token(params) {
+  const r = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST",
+    body: new URLSearchParams({ client_id: localStorage.getItem("cid"), ...params })
+  });
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error_description || d.error);
+  sessionStorage.setItem("tok", JSON.stringify({
+    access: d.access_token,
+    refresh: d.refresh_token || params.refresh_token,
+    exp: Date.now() + (d.expires_in - 60) * 1000 }));
+}
+
+async function api(path, opts = {}) {
+  let t = JSON.parse(sessionStorage.getItem("tok"));
+  if (Date.now() > t.exp) {
+    await token({ grant_type: "refresh_token", refresh_token: t.refresh });
+    t = JSON.parse(sessionStorage.getItem("tok"));
+  }
+  const r = await fetch("https://api.spotify.com/v1" + path, {
+    ...opts,
+    headers: { Authorization: "Bearer " + t.access, "Content-Type": "application/json" }
+  });
+  if (r.status === 429) {
+    const wait = Number(r.headers.get("Retry-After") || 3);
+    if (wait > 60) throw new Error(`Spotify rate limit, retry in ${wait}s.`);
+    await new Promise(s => setTimeout(s, wait * 1000));
+    return api(path, opts);
+  }
+  if (!r.ok) throw new Error(`Spotify ${r.status}: ${await r.text()}`);
+  return r.status === 204 ? null : r.json();
+}
+
+async function paged(path) {
+  const out = [];
+  while (path) {
+    const d = await api(path);
+    out.push(...d.items);
+    path = d.next && d.next.split("/v1")[1];
+  }
+  return out;
+}
+
+const norm = s => s.toLowerCase().replace(/\s*[\(\[].*?[\)\]]| - .*$/g, "").replace(/[^\p{L}\p{N}]/gu, "");
+const keyOf = (title, artist) => norm(title) + "|" + norm(artist);
+
+async function suggest(n) {
+  // Random sample keeps large playlists cheap while still covering their range
+  const sample = [...existing].sort(() => Math.random() - .5).slice(0, 150)
+    .map(t => `${t.name} - ${t.artists[0].name}`).join("\n");
+  const r = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": $("key").value.trim(),
+      "anthropic-version": "2023-06-01",
+      "anthropic-dangerous-direct-browser-access": "true"
+    },
+    body: JSON.stringify({
+      model: "claude-sonnet-5-6",
+      max_tokens: 8000,
+      system: 'Recommend real, released songs similar to the playlist and follow the user request. Never repeat listed songs. Reply with only a JSON array: [{"title":"","artist":""}]',
+      messages: [{ role: "user", content:
+        `Playlist:\n${sample}\n\nRequest: ${$("prompt").value || "match the vibe"}\nGive ${n} songs.` }]
+    })
+  });
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error.message);
+  const text = d.content.filter(c => c.type === "text").map(c => c.text).join("");
+  const json = text.match(/\[[\s\S]*\]/);
+  if (!json) throw new Error("No song list returned. Rephrase the prompt and retry.");
+  return JSON.parse(json[0]);
+}
+
+function clearResults() {
+  found = [];
+  $("results").replaceChildren();
+  $("add").hidden = true;
+}
+$("pl").onchange = clearResults;
+
+async function run(btn, fn) {
+  btn.disabled = true;
+  try { await fn(); } catch (e) { say(e.message); }
+  btn.disabled = false;
+}
+
+$("find").onclick = () => run($("find"), async () => {
+  if (!$("key").value.trim()) return say("Enter your Anthropic API key.");
+  clearResults();
+  $("pl").disabled = true;
+  try {
+    target = $("pl").value;
+    say("Reading playlist…");
+    existing = (await paged(`/playlists/${target}/items?limit=50`))
+      .map(x => x.item || x.track).filter(t => t && t.type === "track" && t.artists?.length);
+    if (!existing.length) return say("That playlist has no readable tracks.");
+    say("Picking songs…");
+    const ideas = await suggest(Math.min(30, Math.max(1, +$("count").value || 15)));
+    const have = new Set(existing.map(t => keyOf(t.name, t.artists[0].name)));
+    for (const [i, s] of ideas.entries()) {
+      say(`Checking Spotify ${i + 1}/${ideas.length}…`);
+      const q = new URLSearchParams({ q: `track:${s.title} artist:${s.artist}`, type: "track", limit: 5 });
+      const hits = (await api("/search?" + q)).tracks.items;
+      // Require an artist match so invented or wrong songs are dropped
+      const t = hits.find(h => h.artists.some(a => norm(a.name) === norm(s.artist)));
+      if (!t || have.has(keyOf(t.name, t.artists[0].name))) continue;
+      have.add(keyOf(t.name, t.artists[0].name));
+      found.push(t);
+      const row = document.createElement("label"), box = document.createElement("input");
+      row.className = "t"; box.type = "checkbox"; box.checked = true; box.value = t.uri;
+      const link = document.createElement("a");
+      link.href = t.external_urls.spotify; link.target = "_blank"; link.textContent = "open";
+      link.style.color = "var(--acc)";
+      row.append(box, `${t.name} by ${t.artists.map(a => a.name).join(", ")} `, link);
+      $("results").append(row);
+    }
+    $("add").hidden = !found.length;
+    say(found.length ? `${found.length} new songs found.` : "Nothing new matched. Change the prompt.");
+  } finally {
+    $("pl").disabled = false;
+  }
+});
+
+$("add").onclick = () => run($("add"), async () => {
+  const uris = [...$("results").querySelectorAll("input:checked")].map(b => b.value);
+  if (!uris.length) return say("Select at least one song.");
+  await api(`/playlists/${target}/items`, { method: "POST", body: JSON.stringify({ uris }) });
+  clearResults();
+  say(`Added ${uris.length} songs.`);
+});
+
+$("logout").onclick = () => { sessionStorage.clear(); location.reload(); };
+
+(async () => {
+  try {
+    const q = new URLSearchParams(location.search);
+    if (q.has("code") || q.has("error")) {
+      history.replaceState(null, "", REDIRECT);
+      if (q.get("state") !== sessionStorage.getItem("state")) throw new Error("Login state mismatch. Connect again.");
+      if (q.has("error")) throw new Error("Spotify login: " + q.get("error"));
+      await token({ grant_type: "authorization_code", code: q.get("code"),
+        redirect_uri: REDIRECT, code_verifier: sessionStorage.getItem("verifier") });
+    }
+    if (!sessionStorage.getItem("tok")) return;
+    const me = await api("/me");
+    const lists = (await paged("/me/playlists?limit=50"))
+      .filter(p => p && (p.owner.id === me.id || p.collaborative));
+    lists.forEach(p => $("pl").add(new Option(p.name, p.id)));
+    $("setup").hidden = true;
+    $("app").hidden = false;
+    say(`${lists.length} editable playlists loaded.`);
+  } catch (e) { say(e.message); }
+})();
+</script>
+</body>
+</html>
